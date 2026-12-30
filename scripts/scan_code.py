@@ -14,6 +14,8 @@ import sys
 from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import flow_checks  # noqa: E402
+from flow import JS_EXT, Span  # noqa: E402
 from secret_patterns import redact, snippet, utf8_output  # noqa: E402
 
 SKIP_DIRS = {"node_modules", ".git", ".venv", "venv", "__pycache__", ".next", "dist", "build", ".turbo", ".cache", "coverage", ".vercel"}
@@ -97,6 +99,7 @@ def main():
     root = sys.argv[1] if len(sys.argv) > 1 else "."
     hits = defaultdict(list)
     tables, rls_on = {}, set()
+    not_followed = []
     admin_paths, has_middleware, routes, called = [], False, [], []
     for rel, text in walk(root):
         low = rel.lower()
@@ -148,6 +151,7 @@ def main():
         if not rel.endswith(CODE_EXT):
             continue
         client = is_client(rel, text)
+        spotted = set()  # (check, line) already reported, so the two methods don't repeat each other
         for cid, label, rx, scope in COMPILED:
             if scope == "client" and not client:
                 continue
@@ -155,6 +159,7 @@ def main():
                 continue
             for m in rx.finditer(text):
                 hits[cid].append(f"{label}: `{snippet(text, m)[:70].strip()}` @ {rel}:{line_of(text, m.start())}" + ("  [browser]" if client else ""))
+                spotted.update((cid, line_of(text, p)) for p in (m.start(), m.end()))
                 if len(hits[cid]) > 40:
                     break
         # IDOR lead: query by id from params with no user filter nearby
@@ -162,6 +167,25 @@ def main():
             window = text[max(0, m.start() - 300): m.end() + 300]
             if not re.search(r"user_id|userId|owner|auth\.uid|session\.user|getUser\(", window):
                 hits["C06"].append(f"Loads a record by ID from the URL with no owner check nearby @ {rel}:{line_of(text, m.start())}")
+                spotted.add(("C06", line_of(text, m.start())))
+        # values followed from the request, whatever they are called
+        if rel.endswith(JS_EXT + (".py",)):
+            if len(text) > 400_000 or len(text) > 20_000 and len(text) / (text.count("\n") + 1) > 500:
+                not_followed.append(f"{rel} (very large or minified)")
+            else:
+                try:
+                    leads = flow_checks.run(rel, text, client)
+                except Exception as e:  # one odd file must not stop the scan, and must not pass silently
+                    leads = []
+                    not_followed.append(f"{rel} ({type(e).__name__})")
+                for cid, label, a, b in leads:
+                    line = line_of(text, a)
+                    if (cid, line) in spotted:
+                        continue
+                    if cid != "C08":
+                        spotted.add((cid, line))
+                    code = " ".join(snippet(text, Span(a, b)).split())
+                    hits[cid].append(f"{label}: `{code[:90]}` @ {rel}:{line}")
         # webhooks
         if re.search(r"webhook", rel, re.I) or re.search(r"checkout\.session\.completed|payment_intent\.succeeded|order_created|subscription_created", text):
             if not re.search(r"constructEvent|constructEventAsync|verifyWebhook|validateEvent|X-Signature|x-signature|createHmac|hmac\.|Webhook\.verify|svix", text):
@@ -217,11 +241,16 @@ def main():
     for cid in sorted(names):
         items = hits.get(cid, [])
         print(f"\n[{cid}] {names[cid]} — {len(items)} lead(s)")
-        for h in items[:30]:
+        for h in items[:50]:
             print("   -", h)
+        if len(items) > 50:
+            print(f"   - ... and {len(items) - 50} more not shown")
         if cid == "C17" and not items:
             print("   - No rate limiting / captcha code found anywhere (check platform settings too)")
+    if not_followed:
+        print(f"\nNOT FULLY CHECKED ({len(not_followed)} files, read them yourself): {', '.join(not_followed[:15])}")
     print("\nLeads are starting points: open each file and confirm before marking a check red.")
+    print("0 leads does NOT mean green: read the relevant code before marking a check green.")
 
 
 if __name__ == "__main__":
