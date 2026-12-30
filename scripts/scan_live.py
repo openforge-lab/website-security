@@ -19,7 +19,7 @@ import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from secret_patterns import find  # noqa: E402
+from secret_patterns import find, utf8_output  # noqa: E402
 
 UA = {"User-Agent": "app-security-audit/1.0 (owner self-check)"}
 PROBE_PATHS = ["/.env", "/.env.local", "/.env.production", "/.git/config", "/config.json",
@@ -148,6 +148,7 @@ def burst_test(origin, path, post):
 
 
 def main():
+    utf8_output()
     global APIKEY
     burst_path = None
     if "--apikey" in sys.argv:

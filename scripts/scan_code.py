@@ -13,6 +13,9 @@ import subprocess
 import sys
 from collections import defaultdict
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from secret_patterns import redact, snippet, utf8_output  # noqa: E402
+
 SKIP_DIRS = {"node_modules", ".git", ".venv", "venv", "__pycache__", ".next", "dist", "build", ".turbo", ".cache", "coverage", ".vercel"}
 CODE_EXT = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue", ".svelte", ".astro", ".py", ".php", ".rb", ".go")
 SQL_EXT = (".sql",)
@@ -70,7 +73,7 @@ def walk(root):
         dns[:] = [d for d in dns if d not in SKIP_DIRS]
         for fn in fns:
             p = os.path.join(dp, fn)
-            rel = os.path.relpath(p, root)
+            rel = os.path.relpath(p, root).replace(os.sep, "/")  # Windows paths use backslashes
             try:
                 if os.path.getsize(p) > 2_000_000:
                     continue
@@ -83,7 +86,14 @@ def line_of(text, off):
     return text.count("\n", 0, off) + 1
 
 
+def git_line(log, m):
+    """The whole changed line, with secrets hidden before it is cut short."""
+    end = log.find("\n", m.start())
+    return redact(log[m.start():end if end != -1 else len(log)])[1:90].strip()
+
+
 def main():
+    utf8_output()
     root = sys.argv[1] if len(sys.argv) > 1 else "."
     hits = defaultdict(list)
     tables, rls_on = {}, set()
@@ -101,13 +111,15 @@ def main():
                 hits["C27"].append(f"Hidden/invisible character U+{ord(m.group(0)):04X} @ {rel}:{line_of(text, m.start())}")
                 break
             for m in re.finditer(r"(curl[^\n|]*\|\s*(ba)?sh|wget [^\n]*\|\s*sh|base64\s+-d|<script|http[s]?://(?!localhost)[^\s)\"']+|ignore (all|previous) instructions|do not (tell|mention|show) the user)", text, re.I):
-                hits["C27"].append(f"Suspicious instruction '{m.group(0)[:60]}' @ {rel}:{line_of(text, m.start())}")
+                hits["C27"].append(f"Suspicious instruction '{snippet(text, m)[:60]}' @ {rel}:{line_of(text, m.start())}")
         if MCP_FILES.search(rel):
             servers = re.findall(r"\"([\w\-@/\.]+)\"\s*:\s*\{[^{}]*\"(command|url)\"", text)
             hits["C28"].append(f"MCP config {rel}: servers = {', '.join(s for s, _ in servers) or '(could not parse)'}")
-            for m in re.finditer(r"\"(npx|uvx|bunx)\"[^\]]*\[[^\]]*\"(-y\"\s*,\s*)?\"([^\"@][^\"]*?)\"", text):
-                if "@" not in m.group(3)[1:]:
-                    hits["C28"].append(f"Unpinned MCP package '{m.group(3)}' (runs latest version every time) @ {rel}")
+            for m in re.finditer(r"\"(npx|uvx|bunx)\"[^\]]*\[([^\]]*)\]", text):
+                # the package is the first argument that isn't a flag; later ones may be keys
+                pkg = next((a for a in re.findall(r"\"([^\"]+)\"", m.group(2)) if not a.startswith("-")), "")
+                if pkg and "@" not in pkg[1:]:
+                    hits["C28"].append(f"Unpinned MCP package '{redact(pkg)}' (runs latest version every time) @ {rel}")
         if rel.endswith(".vsix") or re.search(r"(^|/)\.vscode/extensions\.json$", rel):
             hits["C28"].append(f"Editor extension list: {rel}")
         if rel.endswith(SQL_EXT):
@@ -120,7 +132,7 @@ def main():
                         rls_on.add(m.group(1).strip('"').split(".")[-1])
                     elif label.startswith("Update/insert"):
                         if not re.search(r"with\s+check", m.group(0), re.I):
-                            hits[cid].append(f"{label}: {' '.join(m.group(0).split())[:110]} @ {rel}:{line_of(text, m.start())}")
+                            hits[cid].append(f"{label}: {' '.join(snippet(text, m).split())[:110]} @ {rel}:{line_of(text, m.start())}")
                     else:
                         hits[cid].append(f"{label} @ {rel}:{line_of(text, m.start())}")
             priv_tables = {m.group(1).split(".")[-1] for m in re.finditer(r"create\s+table\s+(?:if\s+not\s+exists\s+)?([\w\.\"]+)\s*\(([^;]*?)\);", text, re.I | re.S) if re.search(r"\b(is_admin|role|plan|credits|subscription_status|tier)\b", m.group(2))}
@@ -142,7 +154,7 @@ def main():
             if scope == "server" and client:
                 continue
             for m in rx.finditer(text):
-                hits[cid].append(f"{label}: `{m.group(0)[:70].strip()}` @ {rel}:{line_of(text, m.start())}" + ("  [browser]" if client else ""))
+                hits[cid].append(f"{label}: `{snippet(text, m)[:70].strip()}` @ {rel}:{line_of(text, m.start())}" + ("  [browser]" if client else ""))
                 if len(hits[cid]) > 40:
                     break
         # IDOR lead: query by id from params with no user filter nearby
@@ -157,9 +169,9 @@ def main():
             if re.search(r"req\.json\(\)|request\.json\(\)|JSON\.parse\(", text) and re.search(r"constructEvent", text):
                 hits["C15"].append(f"Body parsed as JSON before signature check (breaks verification) — confirm order @ {rel}")
         for m in re.finditer(r"success(_url)?[^\n]{0,60}[?&](plan|paid|tier|pro|upgrade)=", text):
-            hits["C15"].append(f"Success URL carries the plan (`{m.group(0)[-40:]}`) — make sure access isn't granted from it @ {rel}:{line_of(text, m.start())}")
+            hits["C15"].append(f"Success URL carries the plan (`{snippet(text, m)[-40:]}`) — make sure access isn't granted from it @ {rel}:{line_of(text, m.start())}")
         for m in re.finditer(r"role['\"]?\s*:\s*['\"]system['\"][^\n]{0,40}content['\"]?\s*:\s*[`'\"][^`'\"]*(code|key|password|secret|token|discount|coupon|internal|api)[^`'\"]*", text, re.I):
-            hits["C24"].append(f"System prompt contains something sensitive (`{m.group(0)[-60:]}`) — users can extract it @ {rel}:{line_of(text, m.start())}")
+            hits["C24"].append(f"System prompt mentions something sensitive (the word `{m.group(1)}`; text not shown) — users can extract it @ {rel}:{line_of(text, m.start())}")
         if not client and re.search(r"(NEXT_PUBLIC_SUPABASE_ANON_KEY|SUPABASE_ANON_KEY|from ['\"]@/lib/supabase['\"])", text) and re.search(r"\.(update|insert|delete|upsert)\(", text):
             hits["C15" if re.search("webhook", rel, re.I) else "C08"].append(f"Server code writes with the anon (browser) Supabase client — under RLS it acts as an anonymous visitor @ {rel}")
         for m in re.finditer(r"fetch\(\s*['\"`](/api/[\w\-/]+)", text):
@@ -185,11 +197,11 @@ def main():
 
     # git history: security switched off by an AI "fix"
     if os.path.isdir(os.path.join(root, ".git")):
-        log = subprocess.run(["git", "-C", root, "log", "--all", "-p", "--no-color", "-U0", "--max-count=500"], capture_output=True, text=True, errors="ignore").stdout
+        log = subprocess.run(["git", "-C", root, "log", "--all", "-p", "--no-color", "-U0", "--max-count=500"], capture_output=True, text=True, encoding="utf-8", errors="ignore").stdout or ""
         for m in re.finditer(r"^\+.*(disable row level security|rejectUnauthorized:\s*false|verify=False|origin:\s*['\"]\*|allow read, write: if true)", log, re.I | re.M):
-            hits["C29"].append(f"Added in git history: `{m.group(0)[1:90].strip()}`")
+            hits["C29"].append(f"Added in git history: `{git_line(log, m)}`")
         for m in re.finditer(r"^-.*(constructEvent|enable row level security|auth\.uid\(\)|requireAuth|getUser\(|ratelimit)", log, re.I | re.M):
-            hits["C29"].append(f"Removed in git history (security check deleted?): `{m.group(0)[1:90].strip()}`")
+            hits["C29"].append(f"Removed in git history (security check deleted?): `{git_line(log, m)}`")
 
     names = {
         "C02": "Secret keys (full key scan is scan_secrets.py)", "C03": "Error details exposed", "C04": "Users' API keys stored", "C05": "Database / RLS",

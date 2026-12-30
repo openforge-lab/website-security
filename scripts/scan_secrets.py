@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from secret_patterns import find  # noqa: E402
+from secret_patterns import find, utf8_output  # noqa: E402
 
 SKIP_DIRS = {"node_modules", ".git", ".venv", "venv", "__pycache__", ".turbo", ".cache"}
 CLIENT_DIRS = re.compile(r"(^|/)(src|app|pages|components|public|dist|build|\.next/static|client|lib|hooks)(/|$)")
@@ -29,7 +29,7 @@ def scan_tree(root):
         dns[:] = [d for d in dns if d not in SKIP_DIRS]
         for fn in fns:
             p = os.path.join(dp, fn)
-            rel = os.path.relpath(p, root)
+            rel = os.path.relpath(p, root).replace(os.sep, "/")  # Windows paths use backslashes
             try:
                 if os.path.getsize(p) > 5_000_000:
                     continue
@@ -63,13 +63,14 @@ def scan_tree(root):
 def scan_git(root):
     if not os.path.isdir(os.path.join(root, ".git")):
         return [], []
-    tracked_env = subprocess.run(["git", "-C", root, "ls-files", "*.env*", ".env*"], capture_output=True, text=True).stdout.split()
-    log = subprocess.run(["git", "-C", root, "log", "--all", "-p", "--no-color", "-U0"], capture_output=True, text=True, errors="ignore").stdout
+    tracked_env = subprocess.run(["git", "-C", root, "ls-files", "*.env*", ".env*"], capture_output=True, text=True, encoding="utf-8", errors="ignore").stdout.splitlines()
+    log = subprocess.run(["git", "-C", root, "log", "--all", "-p", "--no-color", "-U0"], capture_output=True, text=True, encoding="utf-8", errors="ignore").stdout or ""
     hist = sorted({(sev, name, val) for name, val, sev, _ in find(log) if sev != "public"})
     return tracked_env, hist
 
 
 def main():
+    utf8_output()
     root = sys.argv[1] if len(sys.argv) > 1 else "."
     hits = scan_tree(root)
     print(f"== Secret scan: {os.path.abspath(root)}")
