@@ -123,7 +123,7 @@ These are the checks where the hosting provider does real work. They are genuine
 HTTP→HTTPS redirect, valid certificate, HSTS, CSP, X-Content-Type-Options, frame protection, Referrer-Policy. 🔴 no HTTPS; 🟠 HTTPS but key headers missing; 🟢 all present.
 
 **C31 · חומת אש ליישומים (WAF) והגנה מהתקפות עומס (DDoS)** `[scan_live]` `[hosting]`
-Is there an edge layer (WAF / CDN / bot management / DDoS mitigation) in front of the app? The WAF probe in `scan_live` is the main evidence: BLOCKED → 🟢; served normally → 🟠 "no firewall blocking common attacks" (counts as a real failure); no live URL → 🟠 לא נבדק. Header signs alone are supporting evidence only. A WAF blocks common SQLi/XSS payloads, bad bots and floods before they reach the app — an extra layer, not a fix for code holes. 🟠 none detected (or can't confirm); 🟢 detected or confirmed by the host. Never 🔴 on its own unless the app is under active abuse.
+Is there an edge layer (WAF / CDN / bot management / DDoS mitigation) in front of the app? Evidence: edge signs in the response headers from `scan_live`, or what the user / host says. Never send attack-looking requests to test it. A WAF blocks common SQLi/XSS payloads, bad bots and floods before they reach the app — an extra layer, not a fix for code holes. 🟠 no signs and nobody confirmed (write "לא נבדק"), or the host confirmed there is none; 🟢 detected or confirmed by the host. Never 🔴 on its own unless the app is under active abuse.
 
 **C32 · גיבויים ושחזור** `[ask / connector]` `[hosting]`
 Automatic, off-site, versioned backups of DB and files, and a restore that was actually tested. Supabase free tier has no point-in-time recovery. 🔴 no backups; 🟠 backups exist, restore never tested; 🟢 automatic + tested.
