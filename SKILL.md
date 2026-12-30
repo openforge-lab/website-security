@@ -3,7 +3,7 @@ name: app-security-audit
 description: Full security audit (34 checks) for web apps built with AI tools (Lovable, Bolt, Base44, Cursor, Replit, Claude Code). Really checks each hole in the code and live site — exposed keys and files, Supabase/Firebase RLS and storage, reading other users' records, unprotected APIs and admin pages, login decided in the browser, forgeable payments and prices, signup/AI abuse, XSS, SQL injection, SSRF, uploads, vulnerable or AI-hallucinated packages, prompt injection and over-powered AI agents, poisoned AI rules files, risky MCP servers, security disabled by AI, HTTPS, WAF, backups. Ends with a red/orange/green report. Use whenever the user asks to check, audit, scan or secure an app or website, asks "is my app safe / can someone hack it", mentions RLS, API keys, Stripe webhooks, admin pages, fake signups or vibe-coding security, or says בדיקת אבטחה / תבדוק לי את האבטחה / לאבטח את האפליקציה / האם האתר שלי מאובטח. Also use before a launch and after AI changed the code.
 license: MIT
 metadata:
-  version: "1.1.3"
+  version: "1.1.4"
 ---
 
 # App Security Audit — 34 checks
@@ -18,7 +18,7 @@ Usually a non-programmer. Write in the user's language (Hebrew if they write Heb
 
 - Only test apps the user owns or is authorized to test. If a URL clearly belongs to someone else, stop and say so.
 - Read-only during the audit: no code/DB/settings changes, no real payments, no messages to real people, nothing deleted. Live checks are limited to the ordinary GET requests `scan_live.py` makes (pages, JS files, a fixed list of sensitive paths such as `/.env`, one malformed query), logged-in tests with the user's own test accounts, and the rate-limit test if the user approved it. Never send attack strings (XSS, SQL injection, path traversal), floods or brute force, and don't write such requests yourself.
-- Never print a full secret: prefix + first 4 characters (`sk-proj-8fK2…`). The scripts already mask this way.
+- Never print a full secret: prefix + first 4 characters (`sk-proj-8fK2…`). The scripts already mask this way; when you quote code yourself, hide passwords and keys the same way.
 - Colors come from evidence:
   - 🔴 **אדום** — you found the hole (or a secret that must be rotated).
   - 🟠 **כתום** — partial protection, a weaker risk, or you could only partly confirm (e.g. checked migration files, not the live DB). Say what's missing.
@@ -30,10 +30,10 @@ Usually a non-programmer. Write in the user's language (Hebrew if they write Heb
 
 ## Step 1 — Gather what you can
 
-- **Code** (repo / folder): identify framework, DB (Supabase / Firebase / Postgres…), auth, payments, AI providers, where server code lives, and how it's hosted. Then run all three:
+- **Code** (repo / folder): identify framework, DB (Supabase / Firebase / Postgres…), auth, payments, AI providers, where server code lives, and how it's hosted. Then run all three (on Windows, if `python3` isn't found, use `python` or `py`):
   - `python3 scripts/scan_secrets.py <folder>` → C01, C02 (also git history)
   - `python3 scripts/scan_code.py <folder>` → leads for C03–C29 grouped by check ID, incl. SQL migrations, AI rules files, MCP configs, git history
-  - `python3 scripts/scan_deps.py <folder>` → C22, C23 (needs registry access)
+  - `python3 scripts/scan_deps.py <folder>` → C22, C23 (needs registry access; if it prints NOT CHECKED, mark C22 🟠 "לא נבדק")
 - **Live URL**, only after the user confirms the site is theirs. Tell them first what is sent: "אני אקרא את דפי האתר ואבדוק אם קבצים רגישים כמו ‎.env‎ פתוחים לכולם. האתר שלך?" Then run `python3 scripts/scan_live.py <url>` → C01, C02, C03, C11, C17, C29, C30, C31, C33 from the outside. For C31 it only reads response headers; ask the user or the host whether a firewall is on.
 - **Rate-limit test (C17)**, only after the user confirms the site is theirs: find the real login or main API path in the code, then run `python3 scripts/scan_live.py <url> --burst <path>` (add `--post` for a login/API endpoint). For single-page apps on Supabase the real login endpoint is Supabase Auth: `--burst https://<ref>.supabase.co/auth/v1/token?grant_type=password --post --apikey <anon key from the site>` (the network may need that host allowed). If the script says the path only returns the main page, pick the real endpoint — don't report that as a result. It sends 30 quick requests with a fake test email and stops at the first 429. Ask in the same batched question message: "אפשר לשלוח 30 בקשות מהירות לעמוד ההתחברות כדי לבדוק אם יש הגבלת קצב? זה לא מזיק לאתר." 
 - **Connectors / CLIs** (Supabase, Firebase, Stripe, Vercel): use read-only to confirm C05–C10, C07, C15, C32 on the real system — this upgrades 🟠 "from code only" to a firm 🔴/🟢. With a Supabase connector also run the security advisors.
