@@ -9,13 +9,14 @@ Usage: python scan_code.py <project-folder>
 """
 import os
 import re
-import subprocess
 import sys
 from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import flow_checks  # noqa: E402
 from flow import JS_EXT, Span  # noqa: E402
+from project_files import git, mcp_packages, report_links  # noqa: E402
+from project_files import walk as walk_project  # noqa: E402
 from secret_patterns import redact, snippet, utf8_output  # noqa: E402
 
 SKIP_DIRS = {"node_modules", ".git", ".venv", "venv", "__pycache__", ".next", "dist", "build", ".turbo", ".cache", "coverage", ".vercel"}
@@ -71,17 +72,7 @@ def is_client(rel, text):
 
 
 def walk(root):
-    for dp, dns, fns in os.walk(root):
-        dns[:] = [d for d in dns if d not in SKIP_DIRS]
-        for fn in fns:
-            p = os.path.join(dp, fn)
-            rel = os.path.relpath(p, root).replace(os.sep, "/")  # Windows paths use backslashes
-            try:
-                if os.path.getsize(p) > 2_000_000:
-                    continue
-                yield rel, open(p, encoding="utf-8", errors="ignore").read()
-            except Exception:
-                continue
+    return walk_project(root, SKIP_DIRS, 2_000_000)
 
 
 def line_of(text, off):
@@ -118,11 +109,12 @@ def main():
         if MCP_FILES.search(rel):
             servers = re.findall(r"\"([\w\-@/\.]+)\"\s*:\s*\{[^{}]*\"(command|url)\"", text)
             hits["C28"].append(f"MCP config {rel}: servers = {', '.join(s for s, _ in servers) or '(could not parse)'}")
-            for m in re.finditer(r"\"(npx|uvx|bunx)\"[^\]]*\[([^\]]*)\]", text):
-                # the package is the first argument that isn't a flag; later ones may be keys
-                pkg = next((a for a in re.findall(r"\"([^\"]+)\"", m.group(2)) if not a.startswith("-")), "")
-                if pkg and "@" not in pkg[1:]:
-                    hits["C28"].append(f"Unpinned MCP package '{redact(pkg)}' (runs latest version every time) @ {rel}")
+            packages, unclear = mcp_packages(text)
+            for _, name, pinned in packages:
+                if not pinned:
+                    hits["C28"].append(f"Unpinned MCP package '{name}' (runs latest version every time) @ {rel}")
+            for server in unclear:
+                hits["C28"].append(f"MCP server '{server}': could not tell which package it runs, read it yourself @ {rel}")
         if rel.endswith(".vsix") or re.search(r"(^|/)\.vscode/extensions\.json$", rel):
             hits["C28"].append(f"Editor extension list: {rel}")
         if rel.endswith(SQL_EXT):
@@ -220,8 +212,8 @@ def main():
         hits.setdefault("C17", [])
 
     # git history: security switched off by an AI "fix"
-    if os.path.isdir(os.path.join(root, ".git")):
-        log = subprocess.run(["git", "-C", root, "log", "--all", "-p", "--no-color", "-U0", "--max-count=500"], capture_output=True, text=True, encoding="utf-8", errors="ignore").stdout or ""
+    log = git(root, "log", "--all", "-p", "--no-color", "-U0", "--max-count=500")
+    if log:
         for m in re.finditer(r"^\+.*(disable row level security|rejectUnauthorized:\s*false|verify=False|origin:\s*['\"]\*|allow read, write: if true)", log, re.I | re.M):
             hits["C29"].append(f"Added in git history: `{git_line(log, m)}`")
         for m in re.finditer(r"^-.*(constructEvent|enable row level security|auth\.uid\(\)|requireAuth|getUser\(|ratelimit)", log, re.I | re.M):
@@ -247,6 +239,7 @@ def main():
             print(f"   - ... and {len(items) - 50} more not shown")
         if cid == "C17" and not items:
             print("   - No rate limiting / captcha code found anywhere (check platform settings too)")
+    report_links()
     if not_followed:
         print(f"\nNOT FULLY CHECKED ({len(not_followed)} files, read them yourself): {', '.join(not_followed[:15])}")
     print("\nLeads are starting points: open each file and confirm before marking a check red.")

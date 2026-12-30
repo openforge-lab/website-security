@@ -5,10 +5,10 @@ Usage: python scan_secrets.py <project-folder>
 """
 import os
 import re
-import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from project_files import git, report_links, walk  # noqa: E402
 from secret_patterns import find, utf8_output  # noqa: E402
 
 SKIP_DIRS = {"node_modules", ".git", ".venv", "venv", "__pycache__", ".turbo", ".cache"}
@@ -25,46 +25,35 @@ SERVER_HINT = re.compile(r"(^|/)(api|server|functions|supabase/functions|edge|ac
 
 def scan_tree(root):
     hits = []
-    for dp, dns, fns in os.walk(root):
-        dns[:] = [d for d in dns if d not in SKIP_DIRS]
-        for fn in fns:
-            p = os.path.join(dp, fn)
-            rel = os.path.relpath(p, root).replace(os.sep, "/")  # Windows paths use backslashes
-            try:
-                if os.path.getsize(p) > 5_000_000:
-                    continue
-                text = open(p, encoding="utf-8", errors="ignore").read()
-            except Exception:
-                continue
-            for name, val, sev, off in find(text):
-                line = text.count("\n", 0, off) + 1
-                where = "server" if SERVER_HINT.search(rel) else ("CLIENT?" if CLIENT_DIRS.search(rel) else "")
-                if fn.startswith(".env"):
-                    ln = text.splitlines()[line - 1] if line <= len(text.splitlines()) else ""
-                    where = "CLIENT (browser-exposed prefix)" if re.match(r"\s*(NEXT_PUBLIC_|VITE_|REACT_APP_|EXPO_PUBLIC_|PUBLIC_)", ln) else "env file"
-                hits.append((sev, name, val, f"{rel}:{line}", where))
-            if fn.endswith(CODE_EXT) and not SERVER_HINT.search(rel):
-                for rx, label in CLIENT_CODE:
-                    for m in rx.finditer(text):
-                        if re.search(r"ANON_KEY|PUBLISHABLE_KEY|PUBLIC_KEY", m.group(0)):
-                            continue
-                        line = text.count("\n", 0, m.start()) + 1
-                        client = "'use client'" in text[:200] or '"use client"' in text[:200] or CLIENT_DIRS.search(rel)
-                        hits.append(("secret?", label, m.group(0), f"{rel}:{line}", "CLIENT" if client else "check"))
-            if fn.startswith(".env") or fn.endswith(".env"):
-                for m in CLIENT_ENV.finditer(text):
-                    if re.search(r"ANON|PUBLISHABLE|PUBLIC_KEY", m.group(0)):
+    for rel, text in walk(root, SKIP_DIRS, 5_000_000):
+        fn = rel.rsplit("/", 1)[-1]
+        for name, val, sev, off in find(text):
+            line = text.count("\n", 0, off) + 1
+            where = "server" if SERVER_HINT.search(rel) else ("CLIENT?" if CLIENT_DIRS.search(rel) else "")
+            if fn.startswith(".env"):
+                ln = text.splitlines()[line - 1] if line <= len(text.splitlines()) else ""
+                where = "CLIENT (browser-exposed prefix)" if re.match(r"\s*(NEXT_PUBLIC_|VITE_|REACT_APP_|EXPO_PUBLIC_|PUBLIC_)", ln) else "env file"
+            hits.append((sev, name, val, f"{rel}:{line}", where))
+        if fn.endswith(CODE_EXT) and not SERVER_HINT.search(rel):
+            for rx, label in CLIENT_CODE:
+                for m in rx.finditer(text):
+                    if re.search(r"ANON_KEY|PUBLISHABLE_KEY|PUBLIC_KEY", m.group(0)):
                         continue
                     line = text.count("\n", 0, m.start()) + 1
-                    hits.append(("secret?", "Secret-looking var with a browser-exposed prefix", m.group(0).split("=")[0].strip(), f"{rel}:{line}", "CLIENT"))
+                    client = "'use client'" in text[:200] or '"use client"' in text[:200] or CLIENT_DIRS.search(rel)
+                    hits.append(("secret?", label, m.group(0), f"{rel}:{line}", "CLIENT" if client else "check"))
+        if fn.startswith(".env") or fn.endswith(".env"):
+            for m in CLIENT_ENV.finditer(text):
+                if re.search(r"ANON|PUBLISHABLE|PUBLIC_KEY", m.group(0)):
+                    continue
+                line = text.count("\n", 0, m.start()) + 1
+                hits.append(("secret?", "Secret-looking var with a browser-exposed prefix", m.group(0).split("=")[0].strip(), f"{rel}:{line}", "CLIENT"))
     return hits
 
 
 def scan_git(root):
-    if not os.path.isdir(os.path.join(root, ".git")):
-        return [], []
-    tracked_env = subprocess.run(["git", "-C", root, "ls-files", "*.env*", ".env*"], capture_output=True, text=True, encoding="utf-8", errors="ignore").stdout.splitlines()
-    log = subprocess.run(["git", "-C", root, "log", "--all", "-p", "--no-color", "-U0"], capture_output=True, text=True, encoding="utf-8", errors="ignore").stdout or ""
+    tracked_env = git(root, "ls-files", "*.env*", ".env*").splitlines()
+    log = git(root, "log", "--all", "-p", "--no-color", "-U0")
     hist = sorted({(sev, name, val) for name, val, sev, _ in find(log) if sev != "public"})
     return tracked_env, hist
 
@@ -86,6 +75,7 @@ def main():
         print("\n== Keys found in git history (rotate these even if deleted now):")
         for sev, name, val in hist:
             print(f"[{sev.upper():7}] {name}: {val}")
+    report_links()
     print("\nNote: 'public' keys are fine only if RLS / security rules protect the data behind them. 'CLIENT?' means the file likely ships to the browser.")
 
 
