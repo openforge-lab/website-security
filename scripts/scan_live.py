@@ -7,7 +7,8 @@ Optional flags (only on a site the user confirmed is theirs):
 
 Downloads the page and its same-origin JS, looks for secret keys, source maps,
 Supabase/Firebase config, admin-looking routes, and probes a few sensitive paths.
-Sends only a small number of GET requests. Prints masked values only.
+Sends ordinary GET requests only: pages, JS files, a fixed list of sensitive paths,
+one malformed query and one cross-origin header. No attack strings. Prints masked values only.
 
 Usage: python scan_live.py https://myapp.com
 """
@@ -95,9 +96,9 @@ def infra_checks(origin, base):
     rl = [k for k in h if "ratelimit" in k or k == "retry-after"]
     print(f"[C17] Rate-limit headers on the homepage: {', '.join(rl) if rl else 'none seen'}")
     # CORS
-    st3, h3, _, _ = head(origin + "/api/", {"Origin": "https://example-attacker.test"})
+    st3, h3, _, _ = head(origin + "/api/", {"Origin": "https://other-site.example"})
     acao = h3.get("access-control-allow-origin")
-    if acao in ("*", "https://example-attacker.test"):
+    if acao in ("*", "https://other-site.example"):
         cred = h3.get("access-control-allow-credentials")
         print(f"[C29] CORS lets any website call /api/ (Allow-Origin: {acao}{', with credentials!' if cred == 'true' else ''})")
     else:
@@ -109,41 +110,6 @@ def infra_checks(origin, base):
 
 
 APIKEY = None
-WAF_BLOCK_SIGNS = re.compile(r"(access denied|request blocked|forbidden|not acceptable|mod_security|modsecurity|web application firewall|cloudflare|attention required|sucuri|imunify|incapsula|security policy|blocked by)", re.I)
-
-
-def waf_probe(origin):
-    """C31: harmless requests that look like attacks. A WAF blocks them; an unprotected site serves them."""
-    base_st, _, base_body, _ = head(origin + "/?audit_q=hello")
-    base_sign = WAF_BLOCK_SIGNS.search(base_body or "")
-    probes = [
-        "/?audit_q=%3Cscript%3Ealert(1)%3C%2Fscript%3E",
-        "/?id=1%27%20OR%20%271%27%3D%271",
-        "/?file=..%2F..%2F..%2Fetc%2Fpasswd",
-    ]
-    results = []
-    for pr in probes:
-        st, _, body, _ = head(origin + pr)
-        sign = WAF_BLOCK_SIGNS.search(body or "")
-        blocked = (st != base_st and st in (400, 403, 406, 418, 429, 501, 503)) or (st is not None and st == base_st and sign and not base_sign)
-        results.append((pr, st, blocked, sign.group(0) if sign else ""))
-    n = sum(1 for r in results if r[2])
-    detail = "; ".join(f"HTTP {st}{' (' + sg + ')' if sg else ''}" for _, st, _, sg in results)
-    if base_st is None:
-        print("[C31] WAF probe: site unreachable — not checked")
-    elif n == len(results):
-        print(f"[C31] WAF probe: all {n} attack-looking requests BLOCKED ({detail}) — a firewall is active")
-    elif n:
-        print(f"[C31] WAF probe: {n} of {len(results)} attack-looking requests blocked ({detail}) — partial firewall rules")
-    else:
-        hdr = head(origin)[1]
-        blob = " ".join(f"{k}: {v}" for k, v in hdr.items()).lower()
-        edge = sorted({name for sign, name in WAF_SIGNS if sign in blob})
-        if edge:
-            print(f"[C31] WAF probe: {', '.join(edge)} is in front of the site, but all {len(results)} attack-looking requests were served like a normal page — its firewall rules aren't blocking common attacks (DDoS protection may still be active)")
-            return
-        print(f"[C31] WAF probe: all {len(results)} attack-looking requests served like a normal page (normal HTTP {base_st}; probes {detail}) — no firewall blocking common attacks")
-
 
 def burst_test(origin, path, post):
     """C17: 30 quick requests to one endpoint; does the site ever slow us down?"""
@@ -285,10 +251,9 @@ def main():
             note += f"  redirected to {fin}"
         print(f"  {p:22} HTTP {st}{note}")
     infra_checks(origin, base)
-    waf_probe(origin)
     if burst_path:
         burst_test(origin, burst_path, post)
-    print("\nThis is a passive outside view. Doors 3-7 still need the code, database settings or test accounts to confirm.")
+    print("\nThis is an outside view only. Doors 3-7 still need the code, database settings or test accounts to confirm.")
 
 
 if __name__ == "__main__":
