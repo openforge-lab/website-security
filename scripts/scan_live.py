@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
 """Check of a live site the user owns: what the browser can see.
 
-Optional flags (only on a site the user confirmed is theirs):
-  --burst PATH|URL [--post] [--apikey KEY]   send 30 quick requests to see if rate limiting kicks in (C17).
+Nothing is sent without --site-is-mine: add it only after the user confirmed the site is theirs.
+
+Rate-limit test (C17), only after the user agreed to it:
+  --burst PATH|URL --burst-approved [--post] [--apikey KEY]   send up to 30 quick requests to one address.
      For Supabase auth: --burst https://<ref>.supabase.co/auth/v1/token?grant_type=password --post --apikey <anon key>
+     The address must be on the site itself or on the Supabase project its code uses.
+     --apikey takes only a public key (anon / publishable). Redirects are never followed in this test.
 
 Downloads the page and its same-origin JS, looks for secret keys, source maps,
 Supabase/Firebase config, admin-looking routes, and probes a few sensitive paths.
 Sends ordinary GET requests only: pages, JS files, a fixed list of sensitive paths,
 one malformed query and one cross-origin header. No attack strings. Prints masked values only.
 
-Usage: python scan_live.py https://myapp.com
+Redirects to a different site are not followed.
+
+Usage: python scan_live.py https://myapp.com --site-is-mine
 """
+import argparse
 import os
 import re
 import sys
@@ -19,7 +26,7 @@ import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from secret_patterns import find, utf8_output  # noqa: E402
+from secret_patterns import find, jwt_role, utf8_output  # noqa: E402
 
 UA = {"User-Agent": "app-security-audit/1.0 (owner self-check)"}
 PROBE_PATHS = ["/.env", "/.env.local", "/.env.production", "/.git/config", "/config.json",
@@ -30,13 +37,38 @@ FIREBASE_RE = re.compile(r"([a-z0-9\-]+)\.firebaseio\.com|projectId[\"']?\s*:\s*
 WEBHOOK_RE = re.compile(r"""["'`](/api/[A-Za-z0-9_\-/]*(?:webhook|stripe)[A-Za-z0-9_\-/]*)["'`]""", re.I)
 
 
+def same_site(a, b):
+    """Same host, where www. makes no difference."""
+    a, b = (re.sub(r"^www\.", "", (urllib.parse.urlparse(u).hostname or "").lower()) for u in (a, b))
+    return bool(a) and a == b
+
+
+class SameSite(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return super().redirect_request(req, fp, code, msg, headers, newurl) if same_site(req.full_url, newurl) else None
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a):
+        return None
+
+
+OPEN = urllib.request.build_opener(SameSite).open
+OPEN_ONCE = urllib.request.build_opener(NoRedirect).open
+
+
+def landed(url, e):
+    """Where an answer points when its redirect wasn't followed."""
+    return urllib.parse.urljoin(url, e.headers.get("location") or "") if 300 <= e.code < 400 else url
+
+
 def get(url, limit=8_000_000):
     req = urllib.request.Request(url, headers=UA)
     try:
-        with urllib.request.urlopen(req, timeout=20) as r:
+        with OPEN(req, timeout=20) as r:
             return r.status, r.headers.get("content-type", ""), r.read(limit).decode("utf-8", "ignore"), r.geturl()
     except urllib.error.HTTPError as e:
-        return e.code, e.headers.get("content-type", ""), "", url
+        return e.code, e.headers.get("content-type", ""), "", landed(url, e)
     except Exception as e:
         return None, "", str(e), url
 
@@ -59,10 +91,10 @@ def head(url, extra=None):
     h.update(extra or {})
     req = urllib.request.Request(url, headers=h)
     try:
-        with urllib.request.urlopen(req, timeout=20) as r:
+        with OPEN(req, timeout=20) as r:
             return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read(3000).decode("utf-8", "ignore"), r.geturl()
     except urllib.error.HTTPError as e:
-        return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read(3000).decode("utf-8", "ignore"), url
+        return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read(3000).decode("utf-8", "ignore"), landed(url, e)
     except Exception as e:
         return None, {}, str(e), url
 
@@ -109,22 +141,39 @@ def infra_checks(origin, base):
     print(f"[C03] Error page for a bad API request (HTTP {st4}): {'LEAKS internal details: ' + leak.group(0) if leak else 'no internal details seen'}")
 
 
-APIKEY = None
+def burst_problem(url, origin, supabase, apikey):
+    """Why this rate-limit test must not run, or None."""
+    u = urllib.parse.urlparse(url)
+    own = same_site(url, origin)
+    project = u.scheme == "https" and u.hostname in {f"{ref}.supabase.co" for ref in supabase}
+    if u.scheme not in ("http", "https") or u.username or u.password or not (own or project):
+        return "the address is not on this site or on a Supabase project found in its code"
+    if apikey:
+        if not (re.fullmatch(r"sb_publishable_[\w-]+", apikey) or jwt_role(apikey) == "anon"):
+            return "--apikey accepts only a public key (anon / publishable), never a secret one"
+        if u.scheme != "https":
+            return "a key is sent only over https"
+    return None
 
-def burst_test(origin, path, post):
+
+def burst_test(origin, path, post, supabase=(), apikey=None):
     """C17: 30 quick requests to one endpoint; does the site ever slow us down?"""
     import json as _json
     url = path if path.startswith("http") else origin + (path if path.startswith("/") else "/" + path)
+    problem = burst_problem(url, origin, supabase, apikey)
+    if problem:
+        print(f"[C17] NOT RUN, nothing was sent: {problem}.")
+        return
     _, _, home_body, _ = head(origin + "/")
     codes, bodies = [], []
     for i in range(30):
         data = _json.dumps({"email": "ratelimit-audit@example.com", "password": "audit-test-wrong"}).encode() if post else None
         hdrs = dict(UA, **({"Content-Type": "application/json"} if post else {}))
-        if APIKEY:
-            hdrs.update({"apikey": APIKEY, "Authorization": "Bearer " + APIKEY})
+        if apikey:
+            hdrs.update({"apikey": apikey, "Authorization": "Bearer " + apikey})
         req = urllib.request.Request(url, data=data, headers=hdrs, method="POST" if post else "GET")
         try:
-            with urllib.request.urlopen(req, timeout=15) as r:
+            with OPEN_ONCE(req, timeout=15) as r:
                 codes.append(r.status)
                 bodies.append(r.read(3000).decode("utf-8", "ignore"))
         except urllib.error.HTTPError as e:
@@ -139,6 +188,9 @@ def burst_test(origin, path, post):
     if bodies and home_body and all(b[:500] == home_body[:500] for b in bodies[:3]):
         print(f"[C17] Burst test on {path}: this path just returns the site's main page (single-page app) — it isn't the real login/API endpoint. For Supabase apps test https://<project>.supabase.co/auth/v1/token?grant_type=password with --post --apikey <anon key>")
         return
+    if codes and all(c and 300 <= c < 400 for c in codes):
+        print(f"[C17] Burst test on {path}: the address only redirects ({summary}) — run again with the final address")
+        return
     if codes and all(c in (404, 405, 501, None) for c in codes):
         print(f"[C17] Burst test on {path}: endpoint not found / method not allowed ({summary}) — pick the real login or API path and run again")
     elif limited:
@@ -149,27 +201,27 @@ def burst_test(origin, path, post):
 
 def main():
     utf8_output()
-    global APIKEY
-    burst_path = None
-    if "--apikey" in sys.argv:
-        i = sys.argv.index("--apikey")
-        APIKEY = sys.argv[i + 1]
-        del sys.argv[i:i + 2]
-    post = "--post" in sys.argv
-    if "--burst" in sys.argv:
-        i = sys.argv.index("--burst")
-        burst_path = sys.argv[i + 1] if i + 1 < len(sys.argv) else "/"
-        del sys.argv[i:i + 2]
-    if post:
-        sys.argv.remove("--post")
-    if len(sys.argv) < 2:
-        sys.exit("usage: scan_live.py <url>")
-    base = sys.argv[1].rstrip("/")
+    p = argparse.ArgumentParser()
+    p.add_argument("url")
+    p.add_argument("--site-is-mine", action="store_true", help="the user confirmed the site is theirs")
+    p.add_argument("--burst", metavar="PATH|URL")
+    p.add_argument("--burst-approved", action="store_true", help="the user agreed to up to 30 quick requests")
+    p.add_argument("--post", action="store_true")
+    p.add_argument("--apikey")
+    opts = p.parse_args()
+    if not opts.site_is_mine:
+        sys.exit("NOT RUN, nothing was sent. Ask the user if the site is theirs, then add --site-is-mine.")
+    if opts.burst and not opts.burst_approved:
+        sys.exit("NOT RUN, nothing was sent. Ask the user to agree to up to 30 quick requests, then add --burst-approved.")
+    base = opts.url.rstrip("/")
     if not base.startswith("http"):
         base = "https://" + base
-    origin = "{0.scheme}://{0.netloc}".format(urllib.parse.urlparse(base))
     status, _, html, final = get(base)
     print(f"== Live scan: {base} (HTTP {status})")
+    if not same_site(base, final):
+        print(f"The page redirects to a different site ({urllib.parse.urlparse(final).hostname}), which was not opened. If it is also the user's, scan it by its own address.")
+        return
+    origin = "{0.scheme}://{0.netloc}".format(urllib.parse.urlparse(final))
     if not html or status is None:
         print("Could not load the page:", html[:200])
         return
@@ -195,7 +247,7 @@ def main():
     for body in list(texts.values()):
         for m in re.findall(r"""["'](/?(?:_next/static|assets|static)/[^"'\s]+\.js)["']""", body):
             u = urllib.parse.urljoin(origin + "/", m)
-            if u not in texts:
+            if u not in texts and same_site(u, origin):
                 extra.add(u)
     for u in sorted(extra)[:80]:
         st, _, body, _ = get(u)
@@ -252,8 +304,8 @@ def main():
             note += f"  redirected to {fin}"
         print(f"  {p:22} HTTP {st}{note}")
     infra_checks(origin, base)
-    if burst_path:
-        burst_test(origin, burst_path, post)
+    if opts.burst:
+        burst_test(origin, opts.burst, opts.post, supa, opts.apikey)
     print("\nThis is an outside view only. Doors 3-7 still need the code, database settings or test accounts to confirm.")
 
 

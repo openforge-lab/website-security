@@ -3,6 +3,7 @@
 
 No network: every registry request and every npm / pip-audit run is recorded instead of made.
 """
+import base64
 import contextlib
 import io
 import json
@@ -10,13 +11,16 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import project_files  # noqa: E402
 import scan_deps  # noqa: E402
+import scan_live  # noqa: E402
 
 FAKE = "hunter2leak"          # no known key format on purpose
 KEY = "sk-ant-api03-" + "Leak9xQ2" * 6
@@ -33,11 +37,13 @@ def server(*args, command="npx", **more):
     return {"mcpServers": {"tool": {"command": command, "args": list(args), **more}}}
 
 
-def run_deps(files, audit_dir=None):
+def run_deps(files, *options):
     """Run scan_deps. Returns (names asked about, everything npm/pip-audit could see, printed text)."""
     asked, seen, out = [], [], io.StringIO()
 
-    def tool(cmd, cwd=None):
+    def tool(cmd, cwd=None, env=None):
+        if cmd[0] == "pip-audit":
+            assert env == {"PIP_ONLY_BINARY": ":all:"}
         seen.append(" ".join(cmd))
         for n in os.listdir(cwd):
             with open(os.path.join(cwd, n), encoding="utf-8") as f:
@@ -49,7 +55,7 @@ def run_deps(files, audit_dir=None):
             write(root, rel, data)
         project_files.SKIPPED_LINKS.clear()
         with mock.patch.object(scan_deps, "get_json", lambda u: asked.append(u) or (200, {"time": {}, "releases": {}})), \
-                mock.patch.object(scan_deps, "run_tool", tool), mock.patch.object(sys, "argv", ["x", root]), \
+                mock.patch.object(scan_deps, "run_tool", tool), mock.patch.object(sys, "argv", ["x", root, *(options or ["--online"])]), \
                 mock.patch.object(scan_deps, "utf8_output", lambda: None), contextlib.redirect_stdout(out):
             scan_deps.main()
     return "\n".join(asked), "\n".join(seen), out.getvalue()
@@ -93,10 +99,10 @@ class Sending(unittest.TestCase):
 
     def test_npm_sees_only_names_and_versions(self):
         pkg = {"config": {"k": FAKE}, "scripts": {"x": FAKE}, "dependencies": {"react": "^18.0.0", "private": f"git+https://{FAKE}@example.com/p.git", "b": f"https://e.com/b.tgz?token={FAKE}"}}
-        lock = {"lockfileVersion": 3, "packages": {"": {"dependencies": pkg["dependencies"]}, "node_modules/react": {"version": "18.0.0", "resolved": f"https://u:{FAKE}@example.com/react.tgz"},
+        lock = {"lockfileVersion": 3, "packages": {"": {"dependencies": pkg["dependencies"]}, "node_modules/react": {"version": "18.0.0", "resolved": f"https://u:{FAKE}@registry.npmjs.org/react.tgz"},
                                                    "node_modules/private": {"version": "1.0.0", "resolved": f"git+https://{FAKE}@example.com/p.git#abc"}}}
         for files in ({"package.json": pkg}, {"package.json": pkg, "package-lock.json": lock}):
-            files[".npmrc"] = f"registry=https://example.com\n//example.com/:_authToken={FAKE}"
+            files[".npmrc"] = f"registry=https://registry.npmjs.org/\n//registry.npmjs.org/:_authToken={FAKE}"
             asked, seen, out = run_deps(files)
             for text in (asked, seen, out):
                 self.assertNotIn(FAKE, text)
@@ -106,7 +112,7 @@ class Sending(unittest.TestCase):
             self.assertIn("NOT CHECKED", out)
 
     def test_python_requirements(self):
-        text = (f"flask==2.0  # note\nrequests[socks]>=2 ; python_version > '3'\ndjango\n--index-url https://u:{FAKE}@example.com\nx @ https://{FAKE}@example.com/x.zip\n"
+        text = (f"flask==2.0  # note\nrequests[socks]>=2 ; python_version > '3'\ndjango\n--extra-index-url https://download.pytorch.org/whl/cpu\nx @ https://{FAKE}@example.com/x.zip\n"
                 f"git+https://{FAKE}@example.com/y.git\n{KEY}\n-r ../../other.txt\n")
         asked, seen, out = run_deps({"requirements.txt": text})
         for t in (asked, seen, out):
@@ -117,6 +123,98 @@ class Sending(unittest.TestCase):
             self.assertIn(f"/pypi/{name}/", asked)
             self.assertIn(name, seen)
         self.assertIn("5 line(s)", out)
+
+
+    def test_nothing_is_sent_without_the_users_ok(self):
+        asked, seen, out = run_deps({"package.json": {"dependencies": {"react": "1.0.0"}}, "requirements.txt": "flask==2.0"}, "--skip", "x")
+        self.assertEqual(asked + seen, "")
+        self.assertIn("flask, react", out)
+
+    def test_private_names_are_not_sent(self):
+        deps = {"@acme/core": "1.0.0", "@corp/ui": "1.0.0", "inhouse": "1.0.0", "askedto": "1.0.0", "react": "18.0.0"}
+        lock = {"lockfileVersion": 3, "packages": {"": {"dependencies": deps}, "node_modules/react": {"version": "18.0.0", "resolved": "https://registry.npmjs.org/react.tgz", "dependencies": {"inhouse": "1"}},
+                                                   "node_modules/inhouse": {"version": "1.0.0", "resolved": "https://npm.corp.example/inhouse.tgz"}, "node_modules/@acme/core": {"version": "1.0.0"}}}
+        asked, seen, out = run_deps({"package.json": {"name": "@acme/app", "dependencies": deps}, "package-lock.json": lock, ".npmrc": "@corp:registry=https://npm.corp.example",
+                                     ".mcp.json": server("-y", "@acme/mcp")}, "--online", "--skip", "askedto")
+        for name in ("acme", "corp", "inhouse", "askedto"):
+            self.assertNotIn(name, asked + seen)
+        self.assertIn("react", asked)
+        self.assertIn("4 private", out)
+        for files in ({"package.json": {"dependencies": deps}, ".npmrc": "registry=https://npm.corp.example/"}, {"requirements.txt": f"-i https://u:{FAKE}@corp.example/simple\nsecretlib==1"}):
+            asked, seen, out = run_deps(files)
+            self.assertEqual(asked, "")
+            self.assertNotIn("secretlib", seen + out)
+            self.assertNotIn("inhouse", seen)
+            self.assertNotIn(FAKE, out)
+
+
+class Live(unittest.TestCase):
+    """Uses two small web servers on this computer only."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.log = []
+
+        class Site(BaseHTTPRequestHandler):
+            def do_GET(self):
+                cls.log.append((self.headers["Host"], self.path, self.headers.get("apikey")))
+                if self.path.startswith("/away"):
+                    self.send_response(307)
+                    self.send_header("Location", f"http://localhost:{cls.port}/landed")
+                else:
+                    self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"<html>hello</html>")
+            do_POST = do_GET
+
+            def log_message(self, *a):
+                pass
+
+        cls.httpd = HTTPServer(("127.0.0.1", 0), Site)
+        cls.port = cls.httpd.server_port
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+        cls.site = f"http://127.0.0.1:{cls.port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def run_live(self, *args):
+        self.log.clear()
+        env = {**os.environ, "no_proxy": "*", "NO_PROXY": "*"}
+        r = subprocess.run([sys.executable, os.path.join(HERE, "scan_live.py"), *args], capture_output=True, env=env)
+        return (r.stdout + r.stderr).decode("utf-8", "replace")
+
+    def test_needs_approval(self):
+        self.assertIn("NOT RUN", self.run_live(self.site))
+        self.assertIn("NOT RUN", self.run_live(self.site, "--site-is-mine", "--burst", "/login"))
+        self.assertEqual(self.log, [])
+
+    def test_approved_scan_works(self):
+        out = self.run_live(self.site, "--site-is-mine", "--burst", "/login", "--burst-approved")
+        self.assertIn("(HTTP 200)", out)
+        self.assertEqual(len([x for x in self.log if x[1] == "/login"]), 30)
+
+    def test_does_not_leave_the_site(self):
+        self.assertIn("different site", self.run_live(self.site + "/away", "--site-is-mine"))
+        self.run_live(self.site, "--site-is-mine", "--burst", "/away", "--burst-approved")
+        self.assertNotIn("/landed", [x[1] for x in self.log])
+        self.assertIn("NOT RUN", self.run_live(self.site, "--site-is-mine", "--burst", f"http://localhost:{self.port}/x", "--burst-approved"))
+        self.assertNotIn("/x", [x[1] for x in self.log])
+
+    def test_keys(self):
+        def jwt(role):
+            return "eyJhbGciOiJIUzI1NiJ9." + base64.urlsafe_b64encode(json.dumps({"role": role}).encode()).decode().rstrip("=") + ".x"
+        ref, me = "abcdefghijklmnopqrst", "https://me.example"
+        supa = f"https://{ref}.supabase.co/auth/v1/token"
+        check = scan_live.burst_problem
+        self.assertIsNone(check(supa, me, {ref}, jwt("anon")))
+        self.assertIsNone(check("https://www.me.example/api", me, set(), "sb_publishable_abc"))
+        for url, key in [(supa, jwt("service_role")), (supa, "sb_secret_abc"), (supa, "sk_live_abc"), ("http://me.example/a", "sb_publishable_abc"), ("https://evil.example/a", None),
+                         (f"https://{ref}.supabase.co@evil.example/", None), ("https://bcdefghijklmnopqrsta.supabase.co/", None), (supa.replace("https", "http"), None), ("file:///etc/passwd", None)]:
+            with self.subTest(url + str(key)):
+                self.assertTrue(check(url, me, {ref}, key))
 
 
 class Outside(unittest.TestCase):
