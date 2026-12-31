@@ -3,7 +3,7 @@ name: app-security-audit
 description: Full security audit (34 checks) for web apps built with AI tools (Lovable, Bolt, Base44, Cursor, Replit, Claude Code). Really checks each hole in the code and live site — exposed keys and files, Supabase/Firebase RLS and storage, reading other users' records, unprotected APIs and admin pages, login decided in the browser, forgeable payments and prices, signup/AI abuse, XSS, SQL injection, SSRF, uploads, vulnerable or AI-hallucinated packages, prompt injection and over-powered AI agents, poisoned AI rules files, risky MCP servers, security disabled by AI, HTTPS, WAF, backups. Ends with a red/orange/green report. Use whenever the user asks to check, audit, scan or secure an app or website, asks "is my app safe / can someone hack it", mentions RLS, API keys, Stripe webhooks, admin pages, fake signups or vibe-coding security, or says בדיקת אבטחה / תבדוק לי את האבטחה / לאבטח את האפליקציה / האם האתר שלי מאובטח. Also use before a launch and after AI changed the code.
 license: MIT
 metadata:
-  version: "1.2.2"
+  version: "1.2.3"
 ---
 
 # App Security Audit — 34 checks
